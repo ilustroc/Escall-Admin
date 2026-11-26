@@ -2,70 +2,152 @@
 
 namespace App\Services\Cargas;
 
-use DateTime;
+use App\Services\Cargas\SpSync\SpSyncManifest;
+use App\Services\Cargas\SpSync\SpSyncPipeline;
+use App\Services\Cargas\SpSync\SpSyncRunStore;
+use Carbon\CarbonImmutable;
+use DateTimeInterface;
 use Illuminate\Support\Facades\DB;
 use PDO;
 use PDOStatement;
 
 class GestionesSpService
 {
-    private const BATCH_SIZE = 2000;
+    public const BATCH_SIZE = 2000;
 
+    /** @var (callable(string, string): iterable<array<string, mixed>)|null */
+    private $rowSource;
+
+    private SpSyncPipeline $pipeline;
+
+    /**
+     * The optional source is deliberately only an injection seam for isolated
+     * tests. Production always streams from the configured `sp` connection.
+     *
+     * @param (callable(string, string): iterable<array<string, mixed>)|null $rowSource
+     */
+    public function __construct(?callable $rowSource = null, ?SpSyncPipeline $pipeline = null)
+    {
+        $this->rowSource = $rowSource;
+        $this->pipeline = $pipeline ?? app(SpSyncPipeline::class);
+    }
+
+    /** @return array{rows: array<int, array<string, mixed>>, total: int, limit: int} */
     public function preview(string $from, string $to, int $limit = 100): array
     {
-        $statement = $this->openStatement($from, $to);
+        [, , $sourceTo] = $this->validatedRange($from, $to);
         $rows = [];
         $total = 0;
 
-        try {
-            while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
-                $total++;
+        // Opening the source happens before any local write.
+        foreach ($this->source($from, $sourceTo) as $row) {
+            $total++;
+            $mapped = $this->mapRow($row);
 
-                if (count($rows) >= $limit) {
-                    continue;
-                }
-
-                $mapped = $this->mapRow($row);
-                if ($mapped !== null) {
-                    $rows[] = $mapped;
-                }
+            if ($mapped !== null && count($rows) < $limit) {
+                $rows[] = $mapped;
             }
-        } finally {
-            $this->closeStatement($statement);
         }
 
+        return compact('rows', 'total', 'limit');
+    }
+
+    /** Compatibility entry point used by the manual import controller. */
+    public function import(string $from, string $to, SpSyncManifest $manifest): int
+    {
+        return $this->sync($from, $to, manifest: $manifest)['insertados'];
+    }
+
+    /**
+     * Extracts and validates one inclusive date range into local staging before
+     * opening the short transaction that replaces the target period.
+     *
+     * @return array<string,mixed>
+     */
+    public function sync(
+        string $from,
+        string $to,
+        bool $dryRun = false,
+        bool $allowEmpty = false,
+        ?SpSyncManifest $manifest = null,
+    ): array {
+        [$fromDate, $toDate, $sourceTo] = $this->validatedRange($from, $to);
+        $exclusiveTo = CarbonImmutable::parse($sourceTo, 'America/Lima')->startOfDay();
+
+        set_time_limit(0);
+        DB::connection()->disableQueryLog();
+
+        $result = $this->pipeline->execute(
+            process: 'gestiones',
+            from: $fromDate->startOfDay(),
+            exclusiveTo: $exclusiveTo,
+            source: fn (): iterable => $this->source($fromDate->toDateString(), $sourceTo),
+            map: fn (array $row): ?array => $this->mapRow($row),
+            isWithinRange: fn (array $row): bool => $this->isWithinPeriod($row['fecha_gestion'], $fromDate, $sourceTo),
+            promote: function (string $runId, SpSyncRunStore $runs) use ($fromDate, $sourceTo): array {
+                $replaced = $this->deleteLocalPeriod($fromDate, $sourceTo);
+                $promoted = 0;
+                $now = now()->toDateTimeString();
+
+                $runs->eachPayloadBatch($runId, self::BATCH_SIZE, function (array $batch) use (&$promoted, $now): void {
+                    $targetRows = array_map(static fn (array $row): array => array_merge($row, [
+                        'created_at' => $now,
+                        'updated_at' => $now,
+                    ]), $batch);
+                    $this->insertBatch($targetRows);
+                    $promoted += count($targetRows);
+                });
+
+                return compact('replaced', 'promoted');
+            },
+            dryRun: $dryRun,
+            allowEmpty: $allowEmpty,
+            manifest: $manifest,
+        );
+
         return [
-            'rows' => $rows,
-            'total' => $total,
-            'limit' => $limit,
+            'run_id' => $result['id'],
+            'recuperados' => (int) $result['fetched_count'],
+            'validos' => (int) $result['valid_count'],
+            'rechazados' => (int) $result['rejected_count'],
+            'insertados' => (int) $result['promoted_count'],
+            'reemplazados' => (int) $result['replaced_count'],
+            'errores' => (int) $result['rejected_count'],
+            'estado' => $result['status'],
+            'manifiesto_verificado' => (bool) $result['manifest_verified'],
+            'checksum' => $result['actual_checksum'],
+            'periodo' => ['desde' => $fromDate->toDateString(), 'hasta' => $toDate->toDateString()],
+            'tiempo' => round(((int) $result['duration_ms']) / 1000, 3),
         ];
     }
 
-    public function import(string $from, string $to): int
+    /** @return iterable<array<string, mixed>> */
+    private function source(string $from, string $to): iterable
     {
-        set_time_limit(0);
-        ini_set('memory_limit', '1024M');
-        DB::connection()->disableQueryLog();
+        if ($this->rowSource !== null) {
+            return ($this->rowSource)($from, $to);
+        }
 
         $statement = $this->openStatement($from, $to);
 
-        try {
-            return DB::transaction(function () use ($from, $to, $statement): int {
-                DB::table('gestiones')
-                    ->whereBetween('fecha_gestion', [$from, $to])
-                    ->delete();
-
-                return $this->streamIntoLocal($statement);
-            }, 1);
-        } finally {
-            $this->closeStatement($statement);
-        }
+        return (function () use ($statement): \Generator {
+            try {
+                while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
+                    yield $row;
+                }
+            } finally {
+                $this->closeStatement($statement);
+            }
+        })();
     }
 
-    private function openStatement(string $from, string $to): PDOStatement
+    protected function openStatement(string $from, string $to): PDOStatement
     {
         $pdo = DB::connection('sp')->getPdo();
-        $pdo->setAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY, false);
+
+        if (defined('PDO::MYSQL_ATTR_USE_BUFFERED_QUERY')) {
+            $pdo->setAttribute(PDO::MYSQL_ATTR_USE_BUFFERED_QUERY, false);
+        }
 
         $statement = $pdo->prepare('CALL sp_gestiones(?, ?)');
         $statement->execute([$from, $to]);
@@ -73,60 +155,72 @@ class GestionesSpService
         return $statement;
     }
 
-    private function closeStatement(PDOStatement $statement): void
+    protected function closeStatement(PDOStatement $statement): void
     {
         while ($statement->nextRowset()) {
-            // Consume todos los rowsets adicionales devueltos por MariaDB.
+            // MariaDB can return additional empty rowsets after a CALL.
         }
 
         $statement->closeCursor();
     }
 
-    private function streamIntoLocal(PDOStatement $statement): int
+    /** @param array<int, array<string, mixed>> $batch */
+    protected function insertBatch(array $batch): void
     {
-        $batch = [];
-        $inserted = 0;
-        $now = now()->toDateTimeString();
-
-        while ($row = $statement->fetch(PDO::FETCH_ASSOC)) {
-            $mapped = $this->mapRow($row);
-            if ($mapped === null) {
-                continue;
-            }
-
-            $batch[] = array_merge($mapped, [
-                'created_at' => $now,
-                'updated_at' => $now,
-            ]);
-
-            if (count($batch) >= self::BATCH_SIZE) {
-                DB::table('gestiones')->insert($batch);
-                $inserted += count($batch);
-                $batch = [];
-            }
-        }
-
-        if ($batch !== []) {
-            DB::table('gestiones')->insert($batch);
-            $inserted += count($batch);
-        }
-
-        return $inserted;
+        DB::table('gestiones')->insert($batch);
     }
 
-    private function mapRow(array $row): ?array
+    private function deleteLocalPeriod(CarbonImmutable $from, string $exclusiveTo): int
+    {
+        return DB::table('gestiones')
+            ->where('fecha_gestion', '>=', $from->toDateString())
+            ->where('fecha_gestion', '<', $exclusiveTo)
+            ->delete();
+    }
+
+    private function isWithinPeriod(string $date, CarbonImmutable $from, string $exclusiveTo): bool
+    {
+        return $date >= $from->toDateString() && $date < $exclusiveTo;
+    }
+
+    /** @return array{0: CarbonImmutable, 1: CarbonImmutable, 2: string} */
+    public function validatedRange(string $from, string $to): array
+    {
+        $fromDate = $this->strictDate($from, 'from');
+        $toDate = $this->strictDate($to, 'to');
+
+        if ($toDate->lessThan($fromDate)) {
+            throw new \InvalidArgumentException('La fecha --to no puede ser anterior a --from.');
+        }
+
+        return [$fromDate, $toDate, $toDate->addDay()->toDateString()];
+    }
+
+    private function strictDate(string $value, string $name): CarbonImmutable
+    {
+        $date = CarbonImmutable::createFromFormat('!Y-m-d', $value, 'America/Lima');
+        $errors = CarbonImmutable::getLastErrors();
+
+        if (
+            $date === false
+            || ($errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0))
+            || $date->format('Y-m-d') !== $value
+        ) {
+            throw new \InvalidArgumentException("La fecha --{$name} debe tener formato YYYY-MM-DD.");
+        }
+
+        return $date;
+    }
+
+    /** @return array<string, mixed>|null */
+    public function mapRow(array $row): ?array
     {
         $normalized = [];
         foreach ($row as $key => $value) {
             $normalized[$this->normalizeKey((string) $key)] = $value;
         }
 
-        $date = $this->date(
-            $normalized['fecha_gestion']
-                ?? $normalized['fecha_de_gestion']
-                ?? $normalized['fecha_gestion_']
-                ?? null,
-        );
+        $date = $this->date($normalized['fecha_gestion'] ?? $normalized['fecha_de_gestion'] ?? $normalized['fecha_gestion_'] ?? null);
         $dni = $normalized['dni'] ?? $normalized['documento'] ?? null;
 
         if ($date === null || trim((string) $dni) === '') {
@@ -137,41 +231,19 @@ class GestionesSpService
             'fecha_gestion' => $date,
             'dni' => trim((string) $dni),
             'telefono' => $this->cut($normalized['telefono'] ?? $normalized['celular'] ?? null, 25),
-            'status' => $this->defaultValue(
-                $normalized['status']
-                    ?? $normalized['tipo_de_contacto']
-                    ?? $normalized['contacto']
-                    ?? null,
-                'NO CONTACTO',
-            ),
-            'tipificacion' => $this->defaultValue(
-                $normalized['tipificacion']
-                    ?? $normalized['tipo_de_resultado']
-                    ?? $normalized['resultado']
-                    ?? null,
-                'NO CONTESTA',
-            ),
+            'status' => $this->defaultValue($normalized['status'] ?? $normalized['tipo_de_contacto'] ?? $normalized['contacto'] ?? null, 'NO CONTACTO'),
+            'tipificacion' => $this->defaultValue($normalized['tipificacion'] ?? $normalized['tipo_de_resultado'] ?? $normalized['resultado'] ?? null, 'NO CONTESTA'),
             'observacion' => $this->cut($normalized['observacion'] ?? $normalized['obs'] ?? null, 500),
             'fecha_pago' => $this->date($normalized['fecha_pago'] ?? null),
             'monto_pago' => $this->integer($normalized['monto_pago'] ?? $normalized['montopago'] ?? null),
-            'nombre' => $this->cut(
-                $normalized['nombre'] ?? $normalized['agente'] ?? $normalized['usuario'] ?? null,
-                150,
-            ),
+            'nombre' => $this->cut($normalized['nombre'] ?? $normalized['agente'] ?? $normalized['usuario'] ?? null, 150),
         ];
     }
 
     private function normalizeKey(string $key): string
     {
         $key = mb_strtolower($key, 'UTF-8');
-        $key = strtr($key, [
-            'á' => 'a',
-            'é' => 'e',
-            'í' => 'i',
-            'ó' => 'o',
-            'ú' => 'u',
-            'ñ' => 'n',
-        ]);
+        $key = strtr($key, ['á' => 'a', 'é' => 'e', 'í' => 'i', 'ó' => 'o', 'ú' => 'u', 'ñ' => 'n']);
         $key = preg_replace('/[^a-z0-9]+/', '_', $key) ?? '';
 
         return trim($key, '_');
@@ -186,8 +258,11 @@ class GestionesSpService
 
     private function date(mixed $value): ?string
     {
-        $value = trim((string) ($value ?? ''));
+        if ($value instanceof DateTimeInterface) {
+            return $value->format('Y-m-d');
+        }
 
+        $value = trim((string) ($value ?? ''));
         if ($value === '' || in_array($value, ['0000-00-00', '00/00/0000', '00000000'], true)) {
             return null;
         }
@@ -196,7 +271,7 @@ class GestionesSpService
             $date = substr($value, 0, 10);
 
             try {
-                $parsed = new DateTime($date);
+                $parsed = new \DateTimeImmutable($date);
                 $year = (int) $parsed->format('Y');
 
                 return $year >= 1900 && $year <= 2100 ? $parsed->format('Y-m-d') : null;

@@ -17,7 +17,13 @@ const props = defineProps({
     preview: { type: Object, default: null },
 });
 const filters = reactive({ ...props.filtros });
-const importForm = useForm({ fi: filters.fi, ff: filters.ff });
+const importForm = useForm({
+    fi: filters.fi,
+    ff: filters.ff,
+    expected_count: '',
+    expected_checksum: '',
+    manifest_reference: '',
+});
 const { confirmation, ask, confirm, cancel } = useConfirm();
 const columns = [
     { key: 'fecha_gestion', label: 'Fecha' },
@@ -35,7 +41,7 @@ function previewRange() {
 async function importRange() {
     if (!await ask({
         title: 'Reemplazar rango de gestiones',
-        message: `Se eliminarán y volverán a insertar las gestiones locales entre ${filters.fi} y ${filters.ff}. Si el SP falla, la transacción local se revierte.`,
+        message: `Se promoverá el staging validado para ${filters.fi} a ${filters.ff}. Si la extracción, el manifiesto o la promoción fallan, el periodo local no cambia.`,
         confirmText: 'Importar rango',
         tone: 'danger',
     })) return;
@@ -48,17 +54,34 @@ async function importRange() {
 <template>
     <Head title="Gestiones por SP" />
     <AppLayout title="Gestiones por SP" subtitle="Sincronización transaccional desde sp_gestiones." :breadcrumbs="['Operativo', 'Cargas', 'Gestiones por SP']">
-        <PageHeader title="Importar gestiones" description="La vista previa lee el SP en modo unbuffered. La importación reemplaza explícitamente el rango dentro de una transacción.">
+        <PageHeader title="Importar gestiones" description="La extracción se valida en staging y solo se promueve con un manifiesto autoritativo.">
             <template #actions><AppButton href="/cargas/sp/templateCsv" variant="secondary"><ArrowDownTrayIcon class="h-4 w-4" />Plantilla</AppButton></template>
         </PageHeader>
         <FilterPanel>
             <DateRangeFilter v-model:from="filters.fi" v-model:to="filters.ff" :errors="importForm.errors" />
+            <div class="grid gap-3 md:grid-cols-3">
+                <label class="text-sm text-slate-700">
+                    Total autoritativo
+                    <input v-model="importForm.expected_count" type="number" min="0" class="mt-1 w-full rounded-lg border-slate-300" />
+                    <span v-if="importForm.errors.expected_count" class="text-xs text-red-600">{{ importForm.errors.expected_count }}</span>
+                </label>
+                <label class="text-sm text-slate-700">
+                    Referencia del manifiesto
+                    <input v-model="importForm.manifest_reference" type="text" maxlength="255" class="mt-1 w-full rounded-lg border-slate-300" />
+                    <span v-if="importForm.errors.manifest_reference" class="text-xs text-red-600">{{ importForm.errors.manifest_reference }}</span>
+                </label>
+                <label class="text-sm text-slate-700">
+                    Checksum SHA-256 (opcional)
+                    <input v-model="importForm.expected_checksum" type="text" maxlength="64" class="mt-1 w-full rounded-lg border-slate-300" />
+                    <span v-if="importForm.errors.expected_checksum" class="text-xs text-red-600">{{ importForm.errors.expected_checksum }}</span>
+                </label>
+            </div>
             <template #actions>
                 <AppButton variant="secondary" @click="previewRange"><EyeIcon class="h-4 w-4" />Vista previa</AppButton>
                 <AppButton :loading="importForm.processing" @click="importRange"><CloudArrowDownIcon class="h-4 w-4" />Importar</AppButton>
             </template>
         </FilterPanel>
-        <Alert v-if="preview" tone="info" class="mb-4"><strong>{{ preview.total }}</strong> filas leídas. Se muestran como máximo {{ preview.limit }}.</Alert>
+        <Alert v-if="preview" tone="info" class="mb-4"><strong>{{ preview.total }}</strong> filas leídas. Se muestran como máximo {{ preview.limit }}. Este conteo de vista previa no sustituye un manifiesto autoritativo.</Alert>
         <DataTable v-if="preview" :columns="columns" :rows="preview.rows" row-key="dni" />
         <ConfirmDialog v-bind="confirmation" :loading="importForm.processing" @confirm="confirm" @close="cancel" />
     </AppLayout>

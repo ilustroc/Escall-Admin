@@ -2,6 +2,9 @@
 
 namespace App\Services\Cargas;
 
+use App\Services\Cargas\SpSync\SpSyncManifest;
+use App\Services\Cargas\SpSync\SpSyncPipeline;
+use App\Services\Cargas\SpSync\SpSyncRunStore;
 use Carbon\CarbonImmutable;
 use Generator;
 use Illuminate\Support\Facades\DB;
@@ -15,101 +18,90 @@ class LlamadasSpService
     /** @var (callable(string, string): iterable<array<string, mixed>)|null */
     private $rowSource;
 
+    private SpSyncPipeline $pipeline;
+
     /**
      * The optional source is deliberately limited to tests. Production always
      * streams directly from the remote stored procedure.
      *
      * @param (callable(string, string): iterable<array<string, mixed>)|null $rowSource
      */
-    public function __construct(?callable $rowSource = null)
+    public function __construct(?callable $rowSource = null, ?SpSyncPipeline $pipeline = null)
     {
         $this->rowSource = $rowSource;
+        $this->pipeline = $pipeline ?? app(SpSyncPipeline::class);
     }
 
     /**
-     * Synchronizes one semi-open interval [from, to). A transaction protects
-     * the local replacement, so a failed remote read never leaves a partial day.
+     * Synchronizes one semi-open interval [from, to) through isolated staging.
      *
-     * @return array{obtenidos:int,insertados:int,errores:int,rango:array{desde:string,hasta:string},tiempo:float,muestra:array<int,array<string,mixed>>}
+     * @return array<string,mixed>
      */
-    public function sync(string $from, string $to, bool $dryRun = false): array
-    {
+    public function sync(
+        string $from,
+        string $to,
+        bool $dryRun = false,
+        bool $allowEmpty = false,
+        ?SpSyncManifest $manifest = null,
+    ): array {
         [$fromDate, $toDate] = $this->validatedRange($from, $to);
-        $startedAt = microtime(true);
-        $stats = [
-            'obtenidos' => 0,
-            'insertados' => 0,
-            'errores' => 0,
+        set_time_limit(0);
+        DB::connection()->disableQueryLog();
+
+        $result = $this->pipeline->execute(
+            process: 'llamadas',
+            from: $fromDate,
+            exclusiveTo: $toDate,
+            source: fn (): iterable => $this->streamRows($fromDate->format('Y-m-d H:i:s'), $toDate->format('Y-m-d H:i:s')),
+            map: fn (array $row): ?array => $this->mapRow($row),
+            isWithinRange: fn (array $row): bool => $this->isWithinRange($row['fecha_gestion'], $fromDate, $toDate),
+            promote: function (string $runId, SpSyncRunStore $runs) use ($fromDate, $toDate): array {
+                $replaced = $this->deleteLocalPeriod($fromDate, $toDate);
+                $promoted = 0;
+
+                $runs->eachPayloadBatch($runId, self::BATCH_SIZE, function (array $batch) use (&$promoted): void {
+                    $this->insertBatch($batch);
+                    $promoted += count($batch);
+                });
+
+                return compact('replaced', 'promoted');
+            },
+            dryRun: $dryRun,
+            allowEmpty: $allowEmpty,
+            manifest: $manifest,
+        );
+
+        return [
+            'run_id' => $result['id'],
+            'obtenidos' => (int) $result['fetched_count'],
+            'validos' => (int) $result['valid_count'],
+            'rechazados' => (int) $result['rejected_count'],
+            'insertados' => (int) $result['promoted_count'],
+            'reemplazados' => (int) $result['replaced_count'],
+            'errores' => (int) $result['rejected_count'],
+            'estado' => $result['status'],
+            'manifiesto_verificado' => (bool) $result['manifest_verified'],
+            'checksum' => $result['actual_checksum'],
             'rango' => [
                 'desde' => $fromDate->format('Y-m-d H:i:s'),
                 'hasta' => $toDate->format('Y-m-d H:i:s'),
             ],
-            'tiempo' => 0.0,
-            'muestra' => [],
+            'tiempo' => round(((int) $result['duration_ms']) / 1000, 3),
         ];
+    }
 
-        set_time_limit(0);
-        DB::connection()->disableQueryLog();
+    /** @param array<int, array<string,mixed>> $batch */
+    protected function insertBatch(array $batch): void
+    {
+        DB::table('llamadas')->insert($batch);
+    }
 
-        try {
-            if ($dryRun) {
-                foreach ($this->streamRows($stats['rango']['desde'], $stats['rango']['hasta']) as $row) {
-                    $stats['obtenidos']++;
-                    $mapped = $this->mapRow($row);
-
-                    if ($mapped === null || ! $this->isWithinRange($mapped['fecha_gestion'], $fromDate, $toDate)) {
-                        $stats['errores']++;
-
-                        continue;
-                    }
-
-                    if (count($stats['muestra']) < 5) {
-                        $stats['muestra'][] = $mapped;
-                    }
-                }
-            } else {
-                DB::transaction(function () use (&$stats, $fromDate, $toDate): void {
-                    DB::table('llamadas')
-                        ->where('fecha_gestion', '>=', $fromDate->format('Y-m-d H:i:s'))
-                        ->where('fecha_gestion', '<', $toDate->format('Y-m-d H:i:s'))
-                        ->delete();
-
-                    $batch = [];
-
-                    foreach ($this->streamRows($fromDate->format('Y-m-d H:i:s'), $toDate->format('Y-m-d H:i:s')) as $row) {
-                        $stats['obtenidos']++;
-                        $mapped = $this->mapRow($row);
-
-                        if ($mapped === null || ! $this->isWithinRange($mapped['fecha_gestion'], $fromDate, $toDate)) {
-                            $stats['errores']++;
-
-                            continue;
-                        }
-
-                        if (count($stats['muestra']) < 5) {
-                            $stats['muestra'][] = $mapped;
-                        }
-
-                        $batch[] = $mapped;
-
-                        if (count($batch) >= self::BATCH_SIZE) {
-                            DB::table('llamadas')->insert($batch);
-                            $stats['insertados'] += count($batch);
-                            $batch = [];
-                        }
-                    }
-
-                    if ($batch !== []) {
-                        DB::table('llamadas')->insert($batch);
-                        $stats['insertados'] += count($batch);
-                    }
-                }, 1);
-            }
-        } finally {
-            $stats['tiempo'] = round(microtime(true) - $startedAt, 3);
-        }
-
-        return $stats;
+    private function deleteLocalPeriod(CarbonImmutable $from, CarbonImmutable $to): int
+    {
+        return DB::table('llamadas')
+            ->where('fecha_gestion', '>=', $from->format('Y-m-d H:i:s'))
+            ->where('fecha_gestion', '<', $to->format('Y-m-d H:i:s'))
+            ->delete();
     }
 
     /** @return Generator<int, array<string, mixed>> */

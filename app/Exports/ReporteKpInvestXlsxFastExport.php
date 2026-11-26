@@ -86,10 +86,16 @@ class ReporteKpInvestXlsxFastExport
             if (! $v) {
                 return '';
             }
+
+            // Manual managements may have only a calendar day. Keep that
+            // precision instead of inventing 00:00:00 in the XLSX.
+            if (is_string($v) && preg_match('/^\d{4}-\d{2}-\d{2}$/', $v)) {
+                return $v;
+            }
+
             try {
-                // Fecha/hora legible (Excel lo suele reconocer)
                 return Carbon::parse($v)->format('Y-m-d H:i:s');
-            } catch (\Throwable $e) {
+            } catch (\Throwable) {
                 return '';
             }
         };

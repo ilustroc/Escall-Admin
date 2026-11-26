@@ -25,8 +25,8 @@ class ExpertisLlamadasReportTest extends TestCase
             'empresa' => 'ESCALL',
             'documento' => '43115307',
             'titular' => 'CLIENTE ENRIQUECIDO',
-            'codigo' => '43115307-SEPTIEMBRE',
-            'codigo_normalizado' => '43115307-SEPTIEMBRE',
+            'codigo' => '43115307-OH',
+            'codigo_normalizado' => '43115307-OH',
             'tipo_cartera' => 'OH',
             'hash_fila' => hash('sha256', 'assignment'),
             'created_at' => $now,
@@ -49,8 +49,8 @@ class ExpertisLlamadasReportTest extends TestCase
             'empresa' => 'ESCALL',
             'documento' => '43115307',
             'titular' => 'CLIENTE SEPTIEMBRE RECIENTE',
-            'codigo' => '43115307-OH',
-            'codigo_normalizado' => '43115307-OH',
+            'codigo' => '43115307-SEPTIEMBRE',
+            'codigo_normalizado' => '43115307-SEPTIEMBRE',
             'tipo_cartera' => 'OH',
             'hash_fila' => hash('sha256', 'assignment-september-newer'),
             'created_at' => $now,
@@ -110,7 +110,7 @@ class ExpertisLlamadasReportTest extends TestCase
         ];
         $rows = $reportes->gestiones($filtros, false)->get();
         $manual = $rows->firstWhere('origen', 'MANUAL');
-        $discadorAsignado = $rows->firstWhere('dni', '43115307');
+        $discadorAsignado = $rows->first(fn ($r) => $r->origen === 'DISCADOR' && $r->dni === '43115307');
         $discadorSinAsignacion = $rows->firstWhere('dni', '99999999');
 
         $this->assertCount(3, $rows);

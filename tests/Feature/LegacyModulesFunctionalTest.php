@@ -7,6 +7,7 @@ use App\Models\Gestion;
 use App\Models\Pago;
 use App\Models\User;
 use App\Services\Cargas\GestionesSpService;
+use App\Services\Cargas\SpSync\SpSyncManifest;
 use Illuminate\Http\UploadedFile;
 use Illuminate\Support\Facades\Hash;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -40,7 +41,10 @@ class LegacyModulesFunctionalTest extends TestCase
             ->andReturn(['rows' => [['dni' => '12345678']], 'total' => 1, 'limit' => 100]);
         $service->shouldReceive('import')
             ->once()
-            ->with('2026-07-01', '2026-07-02')
+            ->withArgs(fn (string $from, string $to, SpSyncManifest $manifest): bool => $from === '2026-07-01'
+                && $to === '2026-07-02'
+                && $manifest->expectedCount === 1
+                && $manifest->reference === 'manifest-fixture')
             ->andReturn(1);
 
         $this->actingAs($this->user())
@@ -50,7 +54,12 @@ class LegacyModulesFunctionalTest extends TestCase
                 ->component('Cargas/GestionesSp/Index')
                 ->where('preview.total', 1));
 
-        $this->post('/cargas/sp/import', ['fi' => '2026-07-01', 'ff' => '2026-07-02'])
+        $this->post('/cargas/sp/import', [
+            'fi' => '2026-07-01',
+            'ff' => '2026-07-02',
+            'expected_count' => 1,
+            'manifest_reference' => 'manifest-fixture',
+        ])
             ->assertRedirect('/cargas/sp')
             ->assertSessionHas('success');
 

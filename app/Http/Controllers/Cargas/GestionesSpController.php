@@ -50,9 +50,11 @@ class GestionesSpController extends Controller
     ): RedirectResponse {
         [$from, $to] = $request->range();
         try {
-            $inserted = $service->import($from, $to);
+            $inserted = $service->import($from, $to, $request->manifest());
         } catch (\Throwable $exception) {
-            Log::error('Falló la importación desde el SP.', ['exception' => $exception]);
+            Log::error('Falló la importación desde el SP.', [
+                'exception_class' => $exception::class,
+            ]);
 
             return back()->with('error', 'La importación falló y el rango local no fue modificado.');
         }

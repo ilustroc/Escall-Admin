@@ -65,7 +65,8 @@
             "php-http/discovery": true
         },
         "platform": {
-            "php": "8.2.0"
+            "php": "8.2.0",
+            "ext-gd": "2.3.3"
         }
     },
     "minimum-stability": "stable",
