@@ -25,8 +25,8 @@ class UploadRptGestionesDailyRclone extends Command
             ? Carbon::createFromFormat('Y-m-d', $dateOpt, $tz)
             : now()->timezone($tz);
 
-        $fi = $day->toDateString();
-        $ff = $fi;
+        $fi = $day->copy()->startOfMonth()->toDateString();
+        $ff = $day->toDateString();
 
         $year = $day->format('Y');
         $month = $this->monthEsUpper((int)$day->format('m')); // ENERO..DICIEMBRE
