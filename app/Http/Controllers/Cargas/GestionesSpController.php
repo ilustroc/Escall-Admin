@@ -22,6 +22,8 @@ class GestionesSpController extends Controller
                 'ff' => now()->toDateString(),
             ],
             'preview' => null,
+            'syncMode' => (string) config('sp_sync.mode', 'manifest'),
+            'operationalEnabled' => (bool) config('sp_sync.operational_enabled', false),
         ]);
     }
 
@@ -35,6 +37,8 @@ class GestionesSpController extends Controller
             return Inertia::render('Cargas/GestionesSp/Index', [
                 'filtros' => ['fi' => $from, 'ff' => $to],
                 'preview' => $service->preview($from, $to),
+                'syncMode' => (string) config('sp_sync.mode', 'manifest'),
+                'operationalEnabled' => (bool) config('sp_sync.operational_enabled', false),
             ]);
         } catch (\Throwable $exception) {
             Log::error('Falló la vista previa del SP.', ['exception' => $exception]);
@@ -50,7 +54,7 @@ class GestionesSpController extends Controller
     ): RedirectResponse {
         [$from, $to] = $request->range();
         try {
-            $inserted = $service->import($from, $to, $request->manifest());
+            $inserted = $service->import($from, $to, $request->manifest(), $request->policy());
         } catch (\Throwable $exception) {
             Log::error('Falló la importación desde el SP.', [
                 'exception_class' => $exception::class,

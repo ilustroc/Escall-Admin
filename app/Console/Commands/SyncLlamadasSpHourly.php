@@ -2,24 +2,30 @@
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\ResolvesSpSyncPolicy;
 use App\Services\Cargas\LlamadasSpService;
 use App\Services\Cargas\SpSync\SpSyncException;
-use App\Services\Cargas\SpSync\SpSyncManifest;
 use Carbon\CarbonImmutable;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
 
 class SyncLlamadasSpHourly extends Command
 {
+    use ResolvesSpSyncPolicy;
+
     protected $signature = 'llamadas:sync-sp-hourly
                             {--from= : Inicio inclusivo (YYYY-MM-DD HH:MM:SS)}
                             {--to= : Fin exclusivo (YYYY-MM-DD HH:MM:SS)}
                             {--dry-run : Consulta y valida sin borrar ni insertar}
+                            {--mode= : Política manifest u operational; por defecto usa SP_SYNC_MODE}
                             {--expected-count= : Total autoritativo esperado por cada intervalo diario}
                             {--expected-checksum= : SHA-256 autoritativo opcional (solo para un intervalo)}
                             {--manifest-reference= : Referencia auditable del manifiesto autoritativo}
                             {--allow-empty : Autoriza un reemplazo vacío junto con --confirm-empty=ELIMINAR-SIN-ORIGEN}
-                            {--confirm-empty= : Confirmación literal requerida para --allow-empty}';
+                            {--confirm-empty= : Confirmación literal requerida para --allow-empty}
+                            {--allow-source-loss : Autoriza cambios que eliminan o modifican filas locales en modo operational}
+                            {--confirm-source-loss= : Confirmación literal REEMPLAZAR-CON-PERDIDAS}
+                            {--change-reference= : Ticket o referencia técnica auditable para la autorización}';
 
     protected $description = 'Sincroniza llamadas del discador desde sp_gestiones_nc por intervalos diarios idempotentes.';
 
@@ -27,11 +33,7 @@ class SyncLlamadasSpHourly extends Command
     {
         try {
             [$from, $to] = $this->range($llamadas);
-            $manifest = SpSyncManifest::fromInputs(
-                $this->option('expected-count'),
-                $this->option('manifest-reference'),
-                $this->option('expected-checksum'),
-            );
+            [$policy, $manifest] = $this->resolveSyncPolicy();
         } catch (\InvalidArgumentException $e) {
             $this->error($e->getMessage());
 
@@ -68,10 +70,15 @@ class SyncLlamadasSpHourly extends Command
                     $dryRun,
                     $allowEmpty,
                     $manifest,
+                    $policy,
                 );
                 $prefix = sprintf('[%02d/%02d] %s', $index + 1, $count, $sliceFrom->toDateString());
                 $this->info("{$prefix} -> ejecución {$stats['run_id']}; obtenidos: {$stats['obtenidos']}; válidos: {$stats['validos']}; rechazados: {$stats['rechazados']}; insertados: {$stats['insertados']}; reemplazados: {$stats['reemplazados']}; estado: {$stats['estado']}; {$stats['tiempo']} s");
                 $this->line("Checksum sp-sync-sha256-v1: {$stats['checksum']}");
+                $this->line("Modo: {$stats['modo']}; manifiesto verificado: ".($stats['manifiesto_verificado'] ? 'sí' : 'no')."; locales: {$stats['locales']}; faltantes: {$stats['faltantes']}; nuevos: {$stats['nuevos']}");
+                if ($stats['snapshot_id'] !== null) {
+                    $this->line("Snapshot recuperable: {$stats['snapshot_id']}");
+                }
             } catch (\Throwable $e) {
                 $failed = true;
                 $this->error(sprintf('[%02d/%02d] %s -> falló: %s', $index + 1, $count, $sliceFrom->toDateString(), $e->getMessage()));

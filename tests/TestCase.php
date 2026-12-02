@@ -18,6 +18,11 @@ abstract class TestCase extends BaseTestCase
             return;
         }
 
+        $this->createApplicationSchemaForTests();
+    }
+
+    protected function createApplicationSchemaForTests(): void
+    {
         Schema::create('users', function (Blueprint $table): void {
             $table->id();
             $table->string('name');
@@ -36,6 +41,7 @@ abstract class TestCase extends BaseTestCase
             glob(database_path('migrations/2026_07_27_*.php')),
             glob(database_path('migrations/2026_07_29_*.php')),
             glob(database_path('migrations/2026_10_26_*_sp_sync_safety_tables.php')),
+            glob(database_path('migrations/2026_12_02_*_operational_sp_sync_safety.php')),
         );
         sort($migrations);
 
@@ -45,7 +51,7 @@ abstract class TestCase extends BaseTestCase
         }
     }
 
-    private function createLegacyTables(): void
+    protected function createLegacyTables(): void
     {
         Schema::create('data', function (Blueprint $table): void {
             $table->string('codigo')->primary();
@@ -137,6 +143,7 @@ abstract class TestCase extends BaseTestCase
             $table->string('tipificacion')->nullable();
             $table->string('accion')->nullable();
             $table->string('contacto')->nullable();
+            $table->string('resultado')->nullable();
         });
     }
 }

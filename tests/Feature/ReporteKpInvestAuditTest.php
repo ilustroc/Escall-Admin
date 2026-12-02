@@ -8,6 +8,7 @@ use App\Queries\Reportes\ReporteKpInvestQuery;
 use Carbon\Carbon;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Mail;
+use Illuminate\Support\Str;
 use OpenSpout\Reader\Common\Creator\ReaderFactory;
 use Tests\TestCase;
 
@@ -132,6 +133,7 @@ class ReporteKpInvestAuditTest extends TestCase
         Carbon::setTestNow(Carbon::parse('2026-10-24 19:30:00', 'America/Lima'));
         config()->set('mailing.kpinvest_to', ['kp@example.test']);
         Mail::fake();
+        $this->insertSuccessfulSyncRuns('2026-10-19', '2026-10-24');
 
         try {
             $this->artisan('gestiones:mail-kpinvest-weekly')->assertExitCode(0);
@@ -217,6 +219,30 @@ class ReporteKpInvestAuditTest extends TestCase
             'cartera' => 'MULTI_OCTUBRE_2026',
             'campana' => 'MULTI KP',
         ]);
+    }
+
+    private function insertSuccessfulSyncRuns(string $from, string $to): void
+    {
+        $day = Carbon::parse($from, 'America/Lima')->startOfDay();
+        $end = Carbon::parse($to, 'America/Lima')->startOfDay();
+
+        while ($day->lessThanOrEqualTo($end)) {
+            foreach (['gestiones', 'llamadas'] as $process) {
+                DB::table('sp_sync_runs')->insert([
+                    'id' => (string) Str::uuid(),
+                    'process' => $process,
+                    'sync_mode' => 'operational',
+                    'range_start' => $day->format('Y-m-d H:i:s'),
+                    'range_end' => $day->copy()->addDay()->format('Y-m-d H:i:s'),
+                    'fetched_count' => 1,
+                    'valid_count' => 1,
+                    'status' => 'completed',
+                    'created_at' => now(),
+                    'updated_at' => now(),
+                ]);
+            }
+            $day->addDay();
+        }
     }
 
     private function xlsxRowCount(string $binary): int
