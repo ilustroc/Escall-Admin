@@ -1,0 +1,18 @@
+services:
+  mariadb-sp-test:
+    image: mariadb:10.6.28
+    container_name: escall-mariadb-sp-test
+    environment:
+      MARIADB_ROOT_PASSWORD: escall_root_test
+      MARIADB_DATABASE: escall_sp_test
+      MARIADB_USER: escall_test
+      MARIADB_PASSWORD: escall_test
+    ports:
+      - "127.0.0.1:33077:3306"
+    tmpfs:
+      - /var/lib/mysql:size=2g
+    healthcheck:
+      test: ["CMD", "mariadb-admin", "ping", "-h", "127.0.0.1", "-uroot", "-pescall_root_test", "--silent"]
+      interval: 2s
+      timeout: 2s
+      retries: 30

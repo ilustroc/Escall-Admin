@@ -2,10 +2,11 @@
 
 namespace App\Console\Commands;
 
+use App\Exports\ReporteTecCenterXlsxFastExport;
+use App\Services\Cargas\SpSync\SpSyncFreshnessGuard;
+use Carbon\Carbon;
 use Illuminate\Console\Command;
 use Illuminate\Support\Facades\Log;
-use Carbon\Carbon;
-use App\Exports\ReporteTecCenterXlsxFastExport;
 use Symfony\Component\Process\Process;
 
 class UploadRptGestionesDailyRclone extends Command
@@ -16,7 +17,7 @@ class UploadRptGestionesDailyRclone extends Command
 
     protected $description = 'Genera XLSX y lo sube a Google Drive (Compartido conmigo) via rclone';
 
-    public function handle(): int
+    public function handle(SpSyncFreshnessGuard $freshness): int
     {
         $tz = 'America/Lima';
 
@@ -28,8 +29,20 @@ class UploadRptGestionesDailyRclone extends Command
         $fi = $day->copy()->startOfMonth()->toDateString();
         $ff = $day->toDateString();
 
+        try {
+            $unverifiedEmpty = $freshness->assertRange($ff, $ff);
+        } catch (\Throwable $exception) {
+            $this->error($exception->getMessage());
+            Log::error('RPT_GESTIONES upload blocked by SP freshness guard.', ['exception_class' => $exception::class]);
+
+            return self::FAILURE;
+        }
+        if ($unverifiedEmpty !== []) {
+            $this->warn('Advertencia: el día fue aceptado vacío en modo operational sin manifiesto autoritativo.');
+        }
+
         $year = $day->format('Y');
-        $month = $this->monthEsUpper((int)$day->format('m')); // ENERO..DICIEMBRE
+        $month = $this->monthEsUpper((int) $day->format('m')); // ENERO..DICIEMBRE
         $ddmm = $day->format('d.m');
 
         // Nombre final
@@ -38,21 +51,23 @@ class UploadRptGestionesDailyRclone extends Command
         // Generar XLSX local (temporal)
         $rel = "tmp/{$filename}";
         $abs = storage_path("app/{$rel}");
-        if (!is_dir(dirname($abs))) @mkdir(dirname($abs), 0775, true);
+        if (! is_dir(dirname($abs))) {
+            @mkdir(dirname($abs), 0775, true);
+        }
 
-        (new ReporteTecCenterXlsxFastExport())
+        (new ReporteTecCenterXlsxFastExport)
             ->forRange($fi, $ff)
             ->saveTo($abs);
-        
+
         // Rclone config
-        $bin    = env('RCLONE_BIN', 'rclone');
+        $bin = env('RCLONE_BIN', 'rclone');
         $config = env('RCLONE_CONFIG'); // opcional pero recomendado
         $remote = env('RCLONE_REMOTE', 'escall:');
-        $root   = trim(env('RCLONE_ROOT_FOLDER', 'Escall Peru/RPT_GESTIONES'), '/');
+        $root = trim(env('RCLONE_ROOT_FOLDER', 'Escall Peru/RPT_GESTIONES'), '/');
 
         // Destino: escall:Escall Peru/RPT_GESTIONES/2025/DICIEMBRE
-        $remoteDir  = rtrim($remote, ':') . ':' . $root . "/{$year}/{$month}";
-        $remoteFile = $remoteDir . "/{$filename}";
+        $remoteDir = rtrim($remote, ':').':'.$root."/{$year}/{$month}";
+        $remoteFile = $remoteDir."/{$filename}";
 
         try {
             // 1) mkdir (crea toda la ruta si falta)
@@ -71,9 +86,10 @@ class UploadRptGestionesDailyRclone extends Command
             ]);
 
             if ($this->option('dry-run')) {
-                $this->info("DRY RUN:");
-                $this->line("mkdir => " . $this->cmdToString($cmdMkdir));
-                $this->line("copyto => " . $this->cmdToString($cmdCopy));
+                $this->info('DRY RUN:');
+                $this->line('mkdir => '.$this->cmdToString($cmdMkdir));
+                $this->line('copyto => '.$this->cmdToString($cmdCopy));
+
                 return self::SUCCESS;
             }
 
@@ -81,11 +97,12 @@ class UploadRptGestionesDailyRclone extends Command
             $this->runProcess($cmdCopy, 600);
 
             $this->info("Subido: {$remoteFile}");
-            Log::info('RPT_GESTIONES upload OK', compact('remoteFile','fi','ff'));
+            Log::info('RPT_GESTIONES upload OK', compact('remoteFile', 'fi', 'ff'));
 
         } catch (\Throwable $e) {
-            $this->error("Falló upload: " . $e->getMessage());
+            $this->error('Falló upload: '.$e->getMessage());
             Log::error('RPT_GESTIONES upload failed', ['error' => $e->getMessage()]);
+
             return self::FAILURE;
         } finally {
             @unlink($abs);
@@ -100,7 +117,7 @@ class UploadRptGestionesDailyRclone extends Command
         $p->setTimeout($timeoutSeconds);
         $p->run();
 
-        if (!$p->isSuccessful()) {
+        if (! $p->isSuccessful()) {
             $out = trim($p->getOutput());
             $err = trim($p->getErrorOutput());
             throw new \RuntimeException("rclone falló.\nOUT: {$out}\nERR: {$err}");
@@ -123,14 +140,14 @@ class UploadRptGestionesDailyRclone extends Command
     private function cmdToString(array $cmd): string
     {
         // Solo para imprimir en dry-run (no ejecutar)
-        return implode(' ', array_map(fn($x) => str_contains($x, ' ') ? "\"{$x}\"" : $x, $cmd));
+        return implode(' ', array_map(fn ($x) => str_contains($x, ' ') ? "\"{$x}\"" : $x, $cmd));
     }
 
     private function monthEsUpper(int $m): string
     {
         return [
-            1=>'ENERO', 2=>'FEBRERO', 3=>'MARZO', 4=>'ABRIL', 5=>'MAYO', 6=>'JUNIO',
-            7=>'JULIO', 8=>'AGOSTO', 9=>'SEPTIEMBRE', 10=>'OCTUBRE', 11=>'NOVIEMBRE', 12=>'DICIEMBRE',
-        ][$m] ?? (string)$m;
+            1 => 'ENERO', 2 => 'FEBRERO', 3 => 'MARZO', 4 => 'ABRIL', 5 => 'MAYO', 6 => 'JUNIO',
+            7 => 'JULIO', 8 => 'AGOSTO', 9 => 'SEPTIEMBRE', 10 => 'OCTUBRE', 11 => 'NOVIEMBRE', 12 => 'DICIEMBRE',
+        ][$m] ?? (string) $m;
     }
 }

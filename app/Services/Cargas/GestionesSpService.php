@@ -4,7 +4,9 @@ namespace App\Services\Cargas;
 
 use App\Services\Cargas\SpSync\SpSyncManifest;
 use App\Services\Cargas\SpSync\SpSyncPipeline;
+use App\Services\Cargas\SpSync\SpSyncPolicy;
 use App\Services\Cargas\SpSync\SpSyncRunStore;
+use App\Services\Cargas\SpSync\SpSyncTargetPayload;
 use Carbon\CarbonImmutable;
 use DateTimeInterface;
 use Illuminate\Support\Facades\DB;
@@ -53,9 +55,9 @@ class GestionesSpService
     }
 
     /** Compatibility entry point used by the manual import controller. */
-    public function import(string $from, string $to, SpSyncManifest $manifest): int
+    public function import(string $from, string $to, ?SpSyncManifest $manifest, ?SpSyncPolicy $policy = null): int
     {
-        return $this->sync($from, $to, manifest: $manifest)['insertados'];
+        return $this->sync($from, $to, manifest: $manifest, policy: $policy)['insertados'];
     }
 
     /**
@@ -70,6 +72,7 @@ class GestionesSpService
         bool $dryRun = false,
         bool $allowEmpty = false,
         ?SpSyncManifest $manifest = null,
+        ?SpSyncPolicy $policy = null,
     ): array {
         [$fromDate, $toDate, $sourceTo] = $this->validatedRange($from, $to);
         $exclusiveTo = CarbonImmutable::parse($sourceTo, 'America/Lima')->startOfDay();
@@ -77,33 +80,45 @@ class GestionesSpService
         set_time_limit(0);
         DB::connection()->disableQueryLog();
 
-        $result = $this->pipeline->execute(
-            process: 'gestiones',
-            from: $fromDate->startOfDay(),
-            exclusiveTo: $exclusiveTo,
-            source: fn (): iterable => $this->source($fromDate->toDateString(), $sourceTo),
-            map: fn (array $row): ?array => $this->mapRow($row),
-            isWithinRange: fn (array $row): bool => $this->isWithinPeriod($row['fecha_gestion'], $fromDate, $sourceTo),
-            promote: function (string $runId, SpSyncRunStore $runs) use ($fromDate, $sourceTo): array {
-                $replaced = $this->deleteLocalPeriod($fromDate, $sourceTo);
-                $promoted = 0;
-                $now = now()->toDateTimeString();
+        try {
+            $result = $this->pipeline->execute(
+                process: 'gestiones',
+                from: $fromDate->startOfDay(),
+                exclusiveTo: $exclusiveTo,
+                source: fn (): iterable => $this->source($fromDate->toDateString(), $sourceTo),
+                map: fn (array $row): ?array => $this->mapRow($row),
+                isWithinRange: fn (array $row): bool => $this->isWithinPeriod($row['fecha_gestion'], $fromDate, $sourceTo),
+                promote: function (string $runId, SpSyncRunStore $runs) use ($fromDate, $sourceTo): array {
+                    $replaced = $this->deleteLocalPeriod($fromDate, $sourceTo);
+                    $promoted = 0;
+                    $now = now()->toDateTimeString();
 
-                $runs->eachPayloadBatch($runId, self::BATCH_SIZE, function (array $batch) use (&$promoted, $now): void {
-                    $targetRows = array_map(static fn (array $row): array => array_merge($row, [
-                        'created_at' => $now,
-                        'updated_at' => $now,
-                    ]), $batch);
-                    $this->insertBatch($targetRows);
-                    $promoted += count($targetRows);
-                });
+                    $runs->eachPayloadBatch($runId, self::BATCH_SIZE, function (array $batch) use (&$promoted, $now): void {
+                        $targetRows = array_map(static fn (array $row): array => array_merge($row, [
+                            'created_at' => $now,
+                            'updated_at' => $now,
+                        ]), $batch);
+                        $this->insertBatch($targetRows);
+                        $promoted += count($targetRows);
+                    });
 
-                return compact('replaced', 'promoted');
-            },
-            dryRun: $dryRun,
-            allowEmpty: $allowEmpty,
-            manifest: $manifest,
-        );
+                    return compact('replaced', 'promoted');
+                },
+                dryRun: $dryRun,
+                allowEmpty: $allowEmpty,
+                manifest: $manifest,
+                policy: $policy,
+                stageLocal: fn (string $runId, SpSyncRunStore $runs, bool $lockForUpdate): int => $this->stageLocalPeriod(
+                    $runId,
+                    $runs,
+                    $fromDate,
+                    $sourceTo,
+                    $lockForUpdate,
+                ),
+            );
+        } finally {
+            $this->releaseConsoleConnections();
+        }
 
         return [
             'run_id' => $result['id'],
@@ -115,6 +130,11 @@ class GestionesSpService
             'errores' => (int) $result['rejected_count'],
             'estado' => $result['status'],
             'manifiesto_verificado' => (bool) $result['manifest_verified'],
+            'modo' => $result['sync_mode'],
+            'locales' => (int) ($result['local_count'] ?? 0),
+            'faltantes' => (int) ($result['missing_count'] ?? 0),
+            'nuevos' => (int) ($result['added_count'] ?? 0),
+            'snapshot_id' => $result['snapshot_id'],
             'checksum' => $result['actual_checksum'],
             'periodo' => ['desde' => $fromDate->toDateString(), 'hasta' => $toDate->toDateString()],
             'tiempo' => round(((int) $result['duration_ms']) / 1000, 3),
@@ -167,7 +187,9 @@ class GestionesSpService
     /** @param array<int, array<string, mixed>> $batch */
     protected function insertBatch(array $batch): void
     {
-        DB::table('gestiones')->insert($batch);
+        foreach (array_chunk($batch, 250) as $chunk) {
+            DB::table('gestiones')->insert($chunk);
+        }
     }
 
     private function deleteLocalPeriod(CarbonImmutable $from, string $exclusiveTo): int
@@ -176,6 +198,38 @@ class GestionesSpService
             ->where('fecha_gestion', '>=', $from->toDateString())
             ->where('fecha_gestion', '<', $exclusiveTo)
             ->delete();
+    }
+
+    private function stageLocalPeriod(
+        string $runId,
+        SpSyncRunStore $runs,
+        CarbonImmutable $from,
+        string $exclusiveTo,
+        bool $lockForUpdate,
+    ): int {
+        $query = DB::table('gestiones')
+            ->where('fecha_gestion', '>=', $from->toDateString())
+            ->where('fecha_gestion', '<', $exclusiveTo)
+            ->orderBy('id');
+
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
+
+        $count = 0;
+        $sequence = 0;
+        $query->chunkById(self::BATCH_SIZE, function ($rows) use ($runId, $runs, &$count, &$sequence): void {
+            $batch = [];
+            foreach ($rows as $row) {
+                $payload = SpSyncTargetPayload::gestion($row);
+                $count++;
+                $sequence++;
+                $batch[] = ['sequence' => $sequence, 'payload' => $payload, 'row_checksum' => $runs->rowChecksum($payload)];
+            }
+            $runs->stageLocal($runId, $batch);
+        });
+
+        return $count;
     }
 
     private function isWithinPeriod(string $date, CarbonImmutable $from, string $exclusiveTo): bool
@@ -314,5 +368,13 @@ class GestionesSpService
         $value = trim((string) $value);
 
         return $value === '' ? null : mb_substr($value, 0, $length);
+    }
+
+    private function releaseConsoleConnections(): void
+    {
+        if (app()->runningInConsole() && DB::connection()->getDriverName() !== 'sqlite') {
+            DB::disconnect(config('database.default'));
+            DB::disconnect('sp');
+        }
     }
 }

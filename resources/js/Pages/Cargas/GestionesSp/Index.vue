@@ -15,11 +15,14 @@ import AppLayout from '../../../Layouts/AppLayout.vue';
 const props = defineProps({
     filtros: { type: Object, required: true },
     preview: { type: Object, default: null },
+    syncMode: { type: String, default: 'manifest' },
+    operationalEnabled: { type: Boolean, default: false },
 });
 const filters = reactive({ ...props.filtros });
 const importForm = useForm({
     fi: filters.fi,
     ff: filters.ff,
+    mode: props.syncMode,
     expected_count: '',
     expected_checksum: '',
     manifest_reference: '',
@@ -41,7 +44,7 @@ function previewRange() {
 async function importRange() {
     if (!await ask({
         title: 'Reemplazar rango de gestiones',
-        message: `Se promoverá el staging validado para ${filters.fi} a ${filters.ff}. Si la extracción, el manifiesto o la promoción fallan, el periodo local no cambia.`,
+        message: `Se promoverá el staging validado para ${filters.fi} a ${filters.ff} usando el modo ${importForm.mode}. Si una validación o la promoción fallan, el periodo local no cambia.`,
         confirmText: 'Importar rango',
         tone: 'danger',
     })) return;
@@ -54,12 +57,21 @@ async function importRange() {
 <template>
     <Head title="Gestiones por SP" />
     <AppLayout title="Gestiones por SP" subtitle="Sincronización transaccional desde sp_gestiones." :breadcrumbs="['Operativo', 'Cargas', 'Gestiones por SP']">
-        <PageHeader title="Importar gestiones" description="La extracción se valida en staging y solo se promueve con un manifiesto autoritativo.">
+        <PageHeader title="Importar gestiones" description="La extracción se valida en staging antes de abrir la transacción de promoción.">
             <template #actions><AppButton href="/cargas/sp/templateCsv" variant="secondary"><ArrowDownTrayIcon class="h-4 w-4" />Plantilla</AppButton></template>
         </PageHeader>
         <FilterPanel>
             <DateRangeFilter v-model:from="filters.fi" v-model:to="filters.ff" :errors="importForm.errors" />
-            <div class="grid gap-3 md:grid-cols-3">
+            <label v-if="operationalEnabled" class="block text-sm text-slate-700">
+                Política de sincronización
+                <select v-model="importForm.mode" class="mt-1 w-full rounded-lg border-slate-300 md:w-80">
+                    <option value="manifest">Manifiesto autoritativo</option>
+                    <option value="operational">Operativa sin manifiesto</option>
+                </select>
+            </label>
+            <input v-else v-model="importForm.mode" type="hidden" />
+            <Alert v-if="importForm.mode === 'operational'" tone="warning">Modo operativo: compara cantidades y multiplicidad de todas las filas locales, bloquea pérdidas y genera un snapshot recuperable. No certifica que Gesthor haya entregado el universo completo.</Alert>
+            <div v-if="importForm.mode === 'manifest'" class="grid gap-3 md:grid-cols-3">
                 <label class="text-sm text-slate-700">
                     Total autoritativo
                     <input v-model="importForm.expected_count" type="number" min="0" class="mt-1 w-full rounded-lg border-slate-300" />

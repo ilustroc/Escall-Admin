@@ -9,6 +9,7 @@ return new class extends Migration
     public function up(): void
     {
         Schema::create('sp_sync_runs', function (Blueprint $table): void {
+            $table->engine = 'InnoDB';
             $table->uuid('id')->primary();
             $table->string('process', 50);
             $table->dateTime('range_start');
@@ -34,6 +35,7 @@ return new class extends Migration
         });
 
         Schema::create('sp_sync_staging', function (Blueprint $table): void {
+            $table->engine = 'InnoDB';
             $table->id();
             $table->uuid('run_id');
             $table->unsignedBigInteger('sequence');

@@ -4,7 +4,9 @@ namespace App\Services\Cargas;
 
 use App\Services\Cargas\SpSync\SpSyncManifest;
 use App\Services\Cargas\SpSync\SpSyncPipeline;
+use App\Services\Cargas\SpSync\SpSyncPolicy;
 use App\Services\Cargas\SpSync\SpSyncRunStore;
+use App\Services\Cargas\SpSync\SpSyncTargetPayload;
 use Carbon\CarbonImmutable;
 use Generator;
 use Illuminate\Support\Facades\DB;
@@ -43,33 +45,46 @@ class LlamadasSpService
         bool $dryRun = false,
         bool $allowEmpty = false,
         ?SpSyncManifest $manifest = null,
+        ?SpSyncPolicy $policy = null,
     ): array {
         [$fromDate, $toDate] = $this->validatedRange($from, $to);
         set_time_limit(0);
         DB::connection()->disableQueryLog();
 
-        $result = $this->pipeline->execute(
-            process: 'llamadas',
-            from: $fromDate,
-            exclusiveTo: $toDate,
-            source: fn (): iterable => $this->streamRows($fromDate->format('Y-m-d H:i:s'), $toDate->format('Y-m-d H:i:s')),
-            map: fn (array $row): ?array => $this->mapRow($row),
-            isWithinRange: fn (array $row): bool => $this->isWithinRange($row['fecha_gestion'], $fromDate, $toDate),
-            promote: function (string $runId, SpSyncRunStore $runs) use ($fromDate, $toDate): array {
-                $replaced = $this->deleteLocalPeriod($fromDate, $toDate);
-                $promoted = 0;
+        try {
+            $result = $this->pipeline->execute(
+                process: 'llamadas',
+                from: $fromDate,
+                exclusiveTo: $toDate,
+                source: fn (): iterable => $this->streamRows($fromDate->format('Y-m-d H:i:s'), $toDate->format('Y-m-d H:i:s')),
+                map: fn (array $row): ?array => $this->mapRow($row),
+                isWithinRange: fn (array $row): bool => $this->isWithinRange($row['fecha_gestion'], $fromDate, $toDate),
+                promote: function (string $runId, SpSyncRunStore $runs) use ($fromDate, $toDate): array {
+                    $replaced = $this->deleteLocalPeriod($fromDate, $toDate);
+                    $promoted = 0;
 
-                $runs->eachPayloadBatch($runId, self::BATCH_SIZE, function (array $batch) use (&$promoted): void {
-                    $this->insertBatch($batch);
-                    $promoted += count($batch);
-                });
+                    $runs->eachPayloadBatch($runId, self::BATCH_SIZE, function (array $batch) use (&$promoted): void {
+                        $this->insertBatch($batch);
+                        $promoted += count($batch);
+                    });
 
-                return compact('replaced', 'promoted');
-            },
-            dryRun: $dryRun,
-            allowEmpty: $allowEmpty,
-            manifest: $manifest,
-        );
+                    return compact('replaced', 'promoted');
+                },
+                dryRun: $dryRun,
+                allowEmpty: $allowEmpty,
+                manifest: $manifest,
+                policy: $policy,
+                stageLocal: fn (string $runId, SpSyncRunStore $runs, bool $lockForUpdate): int => $this->stageLocalPeriod(
+                    $runId,
+                    $runs,
+                    $fromDate,
+                    $toDate,
+                    $lockForUpdate,
+                ),
+            );
+        } finally {
+            $this->releaseConsoleConnections();
+        }
 
         return [
             'run_id' => $result['id'],
@@ -81,6 +96,11 @@ class LlamadasSpService
             'errores' => (int) $result['rejected_count'],
             'estado' => $result['status'],
             'manifiesto_verificado' => (bool) $result['manifest_verified'],
+            'modo' => $result['sync_mode'],
+            'locales' => (int) ($result['local_count'] ?? 0),
+            'faltantes' => (int) ($result['missing_count'] ?? 0),
+            'nuevos' => (int) ($result['added_count'] ?? 0),
+            'snapshot_id' => $result['snapshot_id'],
             'checksum' => $result['actual_checksum'],
             'rango' => [
                 'desde' => $fromDate->format('Y-m-d H:i:s'),
@@ -93,7 +113,9 @@ class LlamadasSpService
     /** @param array<int, array<string,mixed>> $batch */
     protected function insertBatch(array $batch): void
     {
-        DB::table('llamadas')->insert($batch);
+        foreach (array_chunk($batch, 250) as $chunk) {
+            DB::table('llamadas')->insert($chunk);
+        }
     }
 
     private function deleteLocalPeriod(CarbonImmutable $from, CarbonImmutable $to): int
@@ -102,6 +124,38 @@ class LlamadasSpService
             ->where('fecha_gestion', '>=', $from->format('Y-m-d H:i:s'))
             ->where('fecha_gestion', '<', $to->format('Y-m-d H:i:s'))
             ->delete();
+    }
+
+    private function stageLocalPeriod(
+        string $runId,
+        SpSyncRunStore $runs,
+        CarbonImmutable $from,
+        CarbonImmutable $to,
+        bool $lockForUpdate,
+    ): int {
+        $query = DB::table('llamadas')
+            ->where('fecha_gestion', '>=', $from->format('Y-m-d H:i:s'))
+            ->where('fecha_gestion', '<', $to->format('Y-m-d H:i:s'))
+            ->orderBy('id');
+
+        if ($lockForUpdate) {
+            $query->lockForUpdate();
+        }
+
+        $count = 0;
+        $sequence = 0;
+        $query->chunkById(self::BATCH_SIZE, function ($rows) use ($runId, $runs, &$count, &$sequence): void {
+            $batch = [];
+            foreach ($rows as $row) {
+                $payload = SpSyncTargetPayload::llamada($row);
+                $count++;
+                $sequence++;
+                $batch[] = ['sequence' => $sequence, 'payload' => $payload, 'row_checksum' => $runs->rowChecksum($payload)];
+            }
+            $runs->stageLocal($runId, $batch);
+        });
+
+        return $count;
     }
 
     /** @return Generator<int, array<string, mixed>> */
@@ -271,5 +325,13 @@ class LlamadasSpService
         $value = (string) $value;
 
         return $value === '' ? null : $value;
+    }
+
+    private function releaseConsoleConnections(): void
+    {
+        if (app()->runningInConsole() && DB::connection()->getDriverName() !== 'sqlite') {
+            DB::disconnect(config('database.default'));
+            DB::disconnect('sp');
+        }
     }
 }

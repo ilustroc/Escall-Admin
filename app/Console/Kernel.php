@@ -10,9 +10,10 @@ class Kernel extends ConsoleKernel
     protected function schedule(Schedule $schedule): void
     {
         $tz = 'America/Lima';
+        $syncMode = (string) config('sp_sync.mode', 'manifest');
 
         // Cada hora (minuto 0), EXCEPTO a las 19:00
-        $schedule->command('gestiones:sync-sp-hourly')
+        $schedule->command('gestiones:sync-sp-hourly', ['--mode' => $syncMode])
             ->hourlyAt(0)
             ->timezone($tz)
             ->when(fn () => now()->timezone($tz)->hour !== 19)
@@ -21,7 +22,7 @@ class Kernel extends ConsoleKernel
             ->appendOutputTo(storage_path('logs/gestiones_sync.log'));
 
         // Cada hora, excepto las 19:00: el flujo diario sincroniza antes de enviar el correo.
-        $schedule->command('llamadas:sync-sp-hourly')
+        $schedule->command('llamadas:sync-sp-hourly', ['--mode' => $syncMode])
             ->hourlyAt(0)
             ->timezone($tz)
             ->when(fn () => now()->timezone($tz)->hour !== 19)
@@ -30,10 +31,18 @@ class Kernel extends ConsoleKernel
             ->appendOutputTo(storage_path('logs/llamadas_sync.log'));
 
         // Lunes a sábado 19:00: llamadas -> gestiones manuales -> un único correo.
-        $schedule->command('gestiones:sync-daily-report')
+        $schedule->command('gestiones:sync-daily-report', ['--mode' => $syncMode])
             ->cron('0 19 * * 1-6') // 19:00, Lun-Sab (más seguro que days())
             ->timezone($tz)
             ->name('gestiones_sync_daily_mail')
+            ->withoutOverlapping()
+            ->appendOutputTo(storage_path('logs/gestiones_sync.log'));
+
+        // El payload personal de snapshots vencidos se depura; la auditoría permanece.
+        $schedule->command('sp-sync:snapshots-prune')
+            ->dailyAt('03:30')
+            ->timezone($tz)
+            ->name('sp_sync_snapshots_prune')
             ->withoutOverlapping()
             ->appendOutputTo(storage_path('logs/gestiones_sync.log'));
 

@@ -2,28 +2,37 @@
 
 namespace App\Console\Commands;
 
+use App\Console\Commands\Concerns\ResolvesSpSyncPolicy;
 use App\Exports\ReporteImpulseXlsxFastExport;
 use App\Mail\ReporteGestionesImpulseMail;
 use App\Services\Cargas\GestionesSpService;
 use App\Services\Cargas\SpSync\SpSyncException;
-use App\Services\Cargas\SpSync\SpSyncManifest;
 use Carbon\Carbon;
 use Illuminate\Console\Command;
+use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\Mail;
 
 class SyncGestionesSpHourly extends Command
 {
+    use ResolvesSpSyncPolicy;
+
     protected $signature = 'gestiones:sync-sp-hourly
                             {--from= : Fecha inicial inclusiva (YYYY-MM-DD)}
                             {--to= : Fecha final inclusiva (YYYY-MM-DD)}
                             {--dry-run : Lee y valida el SP sin modificar registros locales}
                             {--send-mail : Envía el correo diario después de sincronizar exitosamente el día actual}
+                            {--retry-mail : Reintenta manualmente un envío diario ambiguo o fallido}
+                            {--confirm-retry-mail= : Confirmación literal REENVIAR-CORREO}
+                            {--mode= : Política manifest u operational; por defecto usa SP_SYNC_MODE}
                             {--expected-count= : Total autoritativo de filas esperado para el rango}
                             {--expected-checksum= : SHA-256 autoritativo opcional (algoritmo sp-sync-sha256-v1)}
                             {--manifest-reference= : Referencia auditable del manifiesto autoritativo}
                             {--allow-empty : Autoriza un reemplazo vacío junto con --confirm-empty=ELIMINAR-SIN-ORIGEN}
-                            {--confirm-empty= : Confirmación literal requerida para --allow-empty}';
+                            {--confirm-empty= : Confirmación literal requerida para --allow-empty}
+                            {--allow-source-loss : Autoriza cambios que eliminan o modifican filas locales en modo operational}
+                            {--confirm-source-loss= : Confirmación literal REEMPLAZAR-CON-PERDIDAS}
+                            {--change-reference= : Ticket o referencia técnica auditable para la autorización}';
 
     protected $description = 'Sincroniza gestiones del SP de forma transaccional y conserva el periodo local ante cualquier fallo.';
 
@@ -34,11 +43,7 @@ class SyncGestionesSpHourly extends Command
 
         try {
             [$from, $to] = $this->range($gestiones, $today);
-            $manifest = SpSyncManifest::fromInputs(
-                $this->option('expected-count'),
-                $this->option('manifest-reference'),
-                $this->option('expected-checksum'),
-            );
+            [$policy, $manifest] = $this->resolveSyncPolicy();
         } catch (\InvalidArgumentException $exception) {
             $this->error($exception->getMessage());
 
@@ -60,13 +65,29 @@ class SyncGestionesSpHourly extends Command
             return self::INVALID;
         }
 
+        if ($this->option('retry-mail') && ! $this->option('send-mail')) {
+            $this->error('--retry-mail requiere --send-mail.');
+
+            return self::INVALID;
+        }
+        if ($this->option('retry-mail') && $this->option('confirm-retry-mail') !== 'REENVIAR-CORREO') {
+            $this->error('El reintento manual requiere --retry-mail --confirm-retry-mail=REENVIAR-CORREO.');
+
+            return self::INVALID;
+        }
+        if (! $this->option('retry-mail') && $this->option('confirm-retry-mail') !== null) {
+            $this->error('--confirm-retry-mail requiere --retry-mail.');
+
+            return self::INVALID;
+        }
+
         $this->info("Sincronizando gestiones: {$from} a {$to} (inclusive).");
         if ($dryRun) {
             $this->warn('DRY RUN: no se eliminarán ni insertarán gestiones.');
         }
 
         try {
-            $stats = $gestiones->sync($from, $to, $dryRun, $allowEmpty, $manifest);
+            $stats = $gestiones->sync($from, $to, $dryRun, $allowEmpty, $manifest, $policy);
         } catch (\Throwable $exception) {
             $this->error('La sincronización falló; el periodo local original permanece intacto.');
             $this->error($exception->getMessage());
@@ -96,10 +117,16 @@ class SyncGestionesSpHourly extends Command
             $stats['tiempo'],
         ));
         $this->line("Checksum sp-sync-sha256-v1: {$stats['checksum']}");
+        $this->line("Modo: {$stats['modo']}; manifiesto verificado: ".($stats['manifiesto_verificado'] ? 'sí' : 'no')."; locales: {$stats['locales']}; faltantes: {$stats['faltantes']}; nuevos: {$stats['nuevos']}");
+        if ($stats['snapshot_id'] !== null) {
+            $this->line("Snapshot recuperable: {$stats['snapshot_id']}");
+        }
         Log::info('Gestiones SP sync completed.', array_merge($stats, ['dry_run' => $dryRun, 'allow_empty' => $allowEmpty]));
 
         if (! $dryRun && $this->option('send-mail')) {
-            $this->sendDailyMail($today, $tz, $stats['reemplazados'], $stats['insertados']);
+            if (! $this->sendDailyMail($today, $tz, $stats['reemplazados'], $stats['insertados'], $stats['run_id'])) {
+                return self::FAILURE;
+            }
         }
 
         return self::SUCCESS;
@@ -128,14 +155,63 @@ class SyncGestionesSpHourly extends Command
             && $this->option('confirm-empty') === 'ELIMINAR-SIN-ORIGEN';
     }
 
-    private function sendDailyMail(string $today, string $tz, int $deleted, int $inserted): void
+    private function sendDailyMail(string $today, string $tz, int $deleted, int $inserted, string $runId): bool
     {
         $to = config('mailing.impulsego_to', []);
 
         if (empty($to)) {
             $this->warn('IMPULSEGO_MAIL_TO vacío (config). No se envía correo.');
 
-            return;
+            return true;
+        }
+
+        $now = now();
+        $claimed = DB::table('sp_sync_report_deliveries')->insertOrIgnore([
+            'report_date' => $today,
+            'sync_run_id' => $runId,
+            'status' => 'sending',
+            'attempts' => 1,
+            'last_attempt_at' => $now,
+            'created_at' => $now,
+            'updated_at' => $now,
+        ]);
+
+        if ($claimed === 0) {
+            $delivery = DB::table('sp_sync_report_deliveries')->where('report_date', $today)->first();
+            if ($delivery !== null && $delivery->status === 'sent') {
+                $this->warn("El reporte {$today} ya fue reservado o enviado; no se genera un correo duplicado.");
+
+                return true;
+            }
+
+            $manualRetry = (bool) $this->option('retry-mail')
+                && $this->option('confirm-retry-mail') === 'REENVIAR-CORREO';
+
+            if (! $manualRetry) {
+                $timeout = max(15, (int) config('sp_sync.report_claim_timeout_minutes', 120));
+                $this->error("El envío anterior quedó {$delivery->status}. Revise al destinatario y, si corresponde, reintente manualmente; una reserva sending mayor a {$timeout} minutos sigue siendo ambigua.");
+
+                return false;
+            }
+
+            $claimed = DB::table('sp_sync_report_deliveries')
+                ->where('report_date', $today)
+                ->whereIn('status', ['failed', 'sending'])
+                ->update([
+                    'sync_run_id' => $runId,
+                    'status' => 'sending',
+                    'error_code' => null,
+                    'attempts' => DB::raw('attempts + 1'),
+                    'last_attempt_at' => $now,
+                    'manual_retry_authorized' => true,
+                    'updated_at' => $now,
+                ]);
+
+            if ($claimed === 0) {
+                $this->warn("El reporte {$today} ya fue reservado por otra ejecución; no se genera un correo duplicado.");
+
+                return true;
+            }
         }
 
         try {
@@ -154,10 +230,25 @@ class SyncGestionesSpHourly extends Command
                 data3: $bin3,
             ));
 
+            DB::table('sp_sync_report_deliveries')->where('report_date', $today)->update([
+                'status' => 'sent',
+                'sent_at' => now(),
+                'updated_at' => now(),
+            ]);
+
             $this->info('Email IMPULSE enviado a '.implode(', ', $to).". Reemplazadas: {$deleted}; insertadas: {$inserted}.");
+
+            return true;
         } catch (\Throwable $exception) {
+            DB::table('sp_sync_report_deliveries')->where('report_date', $today)->update([
+                'status' => 'failed',
+                'error_code' => 'mail_send_failed',
+                'updated_at' => now(),
+            ]);
             $this->error('Falló el envío del correo: '.$exception->getMessage());
-            Log::error('Impulse mail failed', ['exception' => $exception]);
+            Log::error('Impulse mail failed', ['run_id' => $runId, 'exception_class' => $exception::class]);
+
+            return false;
         }
     }
 }
