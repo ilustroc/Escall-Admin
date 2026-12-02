@@ -21,7 +21,7 @@ final class SpSyncRunStore
         $this->insertStageRows('sp_sync_local_staging', $runId, $rows);
     }
 
-    public function create(string $runId, string $process, string $from, string $to, bool $allowEmpty, ?SpSyncManifest $manifest, SpSyncPolicy $policy): void
+    public function create(string $runId, string $process, string $from, string $to, bool $allowEmpty, ?SpSyncManifest $manifest, SpSyncPolicy $policy, bool $dryRun = false): void
     {
         $now = now();
 
@@ -29,6 +29,7 @@ final class SpSyncRunStore
             'id' => $runId,
             'process' => $process,
             'sync_mode' => $policy->mode,
+            'dry_run' => $dryRun,
             'range_start' => $from,
             'range_end' => $to,
             'expected_count' => $manifest?->expectedCount,

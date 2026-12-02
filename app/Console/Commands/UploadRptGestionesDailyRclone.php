@@ -29,16 +29,21 @@ class UploadRptGestionesDailyRclone extends Command
         $fi = $day->copy()->startOfMonth()->toDateString();
         $ff = $day->toDateString();
 
+        $unauditedHistorical = [];
+
         try {
-            $unverifiedEmpty = $freshness->assertRange($ff, $ff);
+            $unverifiedEmpty = $freshness->assertRange($fi, $ff, true, $unauditedHistorical);
         } catch (\Throwable $exception) {
             $this->error($exception->getMessage());
             Log::error('RPT_GESTIONES upload blocked by SP freshness guard.', ['exception_class' => $exception::class]);
 
             return self::FAILURE;
         }
+        if ($unauditedHistorical !== []) {
+            $this->warn('Advertencia: el rango mensual incluye fechas anteriores al inicio de auditoría SP sin verificación histórica.');
+        }
         if ($unverifiedEmpty !== []) {
-            $this->warn('Advertencia: el día fue aceptado vacío en modo operational sin manifiesto autoritativo.');
+            $this->warn('Advertencia: el rango incluye días aceptados vacíos en modo operational sin manifiesto autoritativo.');
         }
 
         $year = $day->format('Y');

@@ -76,6 +76,11 @@ seguido de `\n`. Dos filas idénticas aportan dos veces su hash.
 `sp_sync_snapshots` conserva metadatos; `sp_sync_snapshot_rows` conserva el
 payload recuperable. El snapshot se verifica antes del borrado local y la
 creación del snapshot, el reemplazo y la auditoría comparten una transacción.
+La restauración recupera el **contenido operativo** del periodo (mismos campos
+de negocio) regenerando `id` autoincrementales y `created_at`/`updated_at` en
+`gestiones` igual que una sincronización SP normal; no es una copia física
+idéntica de IDs ni marcas temporales previas (ningún módulo externo mantiene
+claves foráneas contra esos campos).
 
 Los payloads vencen según `SP_SYNC_SNAPSHOT_RETENTION_DAYS` (30 por defecto).
 `sp-sync:snapshots-prune` elimina solo las filas personales vencidas y marca el

@@ -8,4 +8,5 @@ return [
     'snapshot_retention_days' => (int) env('SP_SYNC_SNAPSHOT_RETENTION_DAYS', 30),
     'report_claim_timeout_minutes' => (int) env('SP_SYNC_REPORT_CLAIM_TIMEOUT_MINUTES', 120),
     'staging_stale_minutes' => (int) env('SP_SYNC_STAGING_STALE_MINUTES', 420),
+    'audit_started_at' => env('SP_SYNC_AUDIT_STARTED_AT'),
 ];

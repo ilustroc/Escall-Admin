@@ -110,6 +110,7 @@ final class SpSyncPipeline
                 $allowEmpty,
                 $manifest,
                 $policy,
+                $dryRun,
             );
 
             $phase = 'policy';

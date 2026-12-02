@@ -12,7 +12,15 @@ final class SpSyncSnapshotService
         private readonly SpPeriodLock $periodLock,
     ) {}
 
-    /** @return array{snapshot_id:string,process:string,restored:int,reference:string,newer_changes_authorized:bool} */
+    /**
+     * Restores the operational content (mapped payload rows) of a period from
+     * a verified snapshot. Surrogate auto-increment IDs and batch timestamps
+     * (`created_at`/`updated_at` on `gestiones`) are regenerated identically to
+     * a normal SP sync, as no other module persists foreign keys against them;
+     * this is not a bit-for-bit physical row copy.
+     *
+     * @return array{snapshot_id:string,process:string,restored:int,reference:string,newer_changes_authorized:bool}
+     */
     public function restore(string $snapshotId, string $reference, bool $allowNewerChanges = false): array
     {
         if (preg_match('/^[A-Za-z0-9][A-Za-z0-9._:\/-]{0,254}$/', $reference) !== 1) {

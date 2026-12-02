@@ -143,6 +143,7 @@ abstract class TestCase extends BaseTestCase
             $table->string('tipificacion')->nullable();
             $table->string('accion')->nullable();
             $table->string('contacto')->nullable();
+            $table->string('resultado')->nullable();
         });
     }
 }

@@ -96,6 +96,7 @@ return new class extends Migration
 
         $columnsToDrop = array_values(array_filter([
             'sync_mode',
+            'dry_run',
             'source_attempts',
             'local_count',
             'missing_count',
@@ -117,6 +118,7 @@ return new class extends Migration
     {
         $definitions = [
             'sync_mode' => static fn (Blueprint $table) => $table->string('sync_mode', 20)->default('manifest')->after('process'),
+            'dry_run' => static fn (Blueprint $table) => $table->boolean('dry_run')->default(false)->after('sync_mode'),
             'source_attempts' => static fn (Blueprint $table) => $table->unsignedSmallInteger('source_attempts')->default(0)->after('empty_replacement_authorized'),
             'local_count' => static fn (Blueprint $table) => $table->unsignedBigInteger('local_count')->nullable()->after('valid_count'),
             'missing_count' => static fn (Blueprint $table) => $table->unsignedBigInteger('missing_count')->nullable()->after('local_count'),
